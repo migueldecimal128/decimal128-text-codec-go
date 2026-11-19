@@ -79,7 +79,6 @@ package decimal128textcodec
 import (
 	"errors"
 	"math/bits"
-	"strconv"
 )
 
 /* ---------------------------------------------------------------------------
@@ -473,7 +472,7 @@ const (
  * optional character is a single byte at the front of the form: a spelling that
  * ever put one elsewhere would render wrong rather than fail to compile. The
  * one exception is written where it happens, in zerAscii's exponent form,
- * where the byte is a TRAILING '+' overwritten by AppendInt's own '-'.
+ * where the byte is a TRAILING '+' overwritten by appendInt's own '-'.
  */
 const infinityText = "Infinity"
 
@@ -525,19 +524,14 @@ func mulhi64(x, y uint64) uint64 {
 	return hi
 }
 
-// Leading zero count, 64 for zero.
-func clz64(v uint64) int {
-	return bits.LeadingZeros64(v)
-}
-
 // Compute the bit-length of a 128-bit unsigned value: the position of the highest set bit,
 // plus one. Returns 0 for the zero value.
 func calcBitLen128(dw1, dw0 uint64) int {
 	if dw1 != 0 {
-		return 128 - clz64(dw1)
+		return 128 - bits.LeadingZeros64(dw1)
 	}
 	if dw0 != 0 {
-		return 64 - clz64(dw0)
+		return 64 - bits.LeadingZeros64(dw0)
 	}
 	return 0
 }
@@ -554,15 +548,17 @@ func calcDigitLen128(dw1, dw0 uint64) int {
 	p1 := pow10Table[pow10Offset+1]
 	p0 := pow10Table[pow10Offset]
 	if dw1 != p1 {
+		below1 := 0
 		if dw1 < p1 {
-			return hiDigitCount - 1
+			below1 = 1
 		}
-		return hiDigitCount
+		return hiDigitCount - below1
 	}
+	below0 := 0
 	if dw0 < p0 {
-		return hiDigitCount - 1
+		below0 = 1
 	}
-	return hiDigitCount
+	return hiDigitCount - below0
 }
 
 // Multiply a 64-bit unsigned value x by 10^pow10 and add a 64-bit integer a, producing the
@@ -584,7 +580,7 @@ func u128FmaPow10(x uint64, pow10 int, a uint64) (outHi, outLo uint64) {
 // using two hardware 64-bit divides.
 func u113DivModPow10Max9(dwHi, dwLo uint64, pow10 int) (qHi, qLo, rem uint64) {
 	verify(func() bool { return pow10 >= 1 && pow10 <= 9 }, "pow10 is in the kernel's 1..9 range")
-	verify(func() bool { return clz64(dwHi) >= 15 }, "the dividend is at most 113 bits")
+	verify(func() bool { return bits.LeadingZeros64(dwHi) >= 15 }, "the dividend is at most 113 bits")
 
 	mask := (uint64(1) << pow10) - 1
 	b := dwLo & mask
@@ -668,10 +664,7 @@ func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uin
 	dw0T := dw0
 	digitsRemaining := truncationNeeded
 	for digitsRemaining > 0 {
-		stepPow10 := digitsRemaining
-		if stepPow10 > 9 {
-			stepPow10 = 9
-		}
+		stepPow10 := min(digitsRemaining, 9)
 		var rem uint64
 		dw1T, dw0T, rem = u113DivModPow10Max9(dw1T, dw0T, stepPow10)
 		stepResidue := residueFromValuePow10(0, rem, stepPow10)
@@ -860,6 +853,7 @@ func render8DigitsBeforeIndex(dw uint64, ascii []byte, offMaxx int) {
 	g := (gh * mU32Div1e1) >> sU32Div1e1
 	h := gh - (g * 10)
 
+	demand(offMaxx-8 >= 0 && offMaxx <= len(ascii), "render8DigitsBeforeIndex: offset out of range")
 	ascii[offMaxx-8] = byte('0' + a)
 	ascii[offMaxx-7] = byte('0' + b)
 	ascii[offMaxx-6] = byte('0' + c)
@@ -894,6 +888,7 @@ func renderTailDigitsBeforeIndex(renderDigitCount int, dw uint64, ascii []byte, 
 		b := ab - (a * 10)
 		c := (cd * mU32Div1e1) >> sU32Div1e1
 		d := cd - (c * 10)
+		demand(ib-4 >= 0 && ib <= len(ascii), "u128ToAscii: offset out of range")
 		ascii[ib-4] = byte('0' + a)
 		ascii[ib-3] = byte('0' + b)
 		ascii[ib-2] = byte('0' + c)
@@ -956,6 +951,30 @@ func u128ToAscii(digitPrintCount int, dw1, dw0 uint64, ascii []byte, off int) in
 		renderTailDigitsBeforeIndex(remainingDigitCount, dw0T, ascii, ich)
 	}
 	return digitPrintCount
+}
+
+// Write a signed decimal exponent at off, returning its length. The magnitude never exceeds
+// 6176, so it is at most four digits.
+func appendInt(out []byte, off, v int) int {
+	signLen := 0
+	magnitude := v
+	if v < 0 {
+		out[off] = '-'
+		signLen = 1
+		magnitude = -v
+	}
+	var digitLen int
+	if magnitude >= 1000 {
+		digitLen = 4
+	} else if magnitude >= 100 {
+		digitLen = 3
+	} else if magnitude >= 10 {
+		digitLen = 2
+	} else {
+		digitLen = 1
+	}
+	renderTailDigitsBeforeIndex(digitLen, uint64(magnitude), out, off+signLen+digitLen)
+	return signLen + digitLen
 }
 
 /* --------------------------------------------------------------------------
@@ -1025,9 +1044,9 @@ func zerAscii(out []byte, sign bool, qExp int) int {
 		signLen = 1
 	}
 	// A positive exponent needs an explicit '+'; a negative one prints its own
-	// '-' from AppendInt. Write the '+' unconditionally and let AppendInt land
+	// '-' from appendInt. Write the '+' unconditionally and let appendInt land
 	// on top of it when qExp < 0 -- the same discipline as the leading sign,
-	// pointed the other way. It is correct only because AppendInt emits a '-'
+	// pointed the other way. It is correct only because appendInt emits a '-'
 	// for a negative value and emits nothing for a positive one, and because the
 	// plain form above has already taken every qExp in [-6, 0], so this branch
 	// never sees zero.
@@ -1038,10 +1057,8 @@ func zerAscii(out []byte, sign bool, qExp int) int {
 	baseLen := signLen + len(zeroExpText) + plusLen
 	out[0] = '-' // overwritten by the '0' when unsigned
 	copy(out[signLen:], zeroExpText)
-	out[signLen+len(zeroExpText)] = '+' // overwritten by AppendInt's '-' when qExp < 0
-	// strconv.AppendInt writes in place: out[:baseLen] keeps the buffer's
-	// capacity, so nothing is reallocated.
-	return len(strconv.AppendInt(out[:baseLen], int64(qExp), 10))
+	out[signLen+len(zeroExpText)] = '+' // overwritten by appendInt's '-' when qExp < 0
+	return baseLen + appendInt(out, baseLen, qExp)
 }
 
 // Format a finite non-zero value with qExp == 0 as a plain integer sequence: no radix point,
@@ -1064,10 +1081,7 @@ func fnzToIntegerAscii(out []byte, sign bool, digitLen int, dw1, dw0 uint64) int
 // zeros are written directly into the buffer before the digits.
 func fnzToDecimalPointAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 uint64) int {
 	digitsRightOfDecimal := -qExp
-	leadingZeroCount := 1 + digitsRightOfDecimal - digitLen
-	if leadingZeroCount < 0 {
-		leadingZeroCount = 0
-	}
+	leadingZeroCount := max(1+digitsRightOfDecimal-digitLen, 0)
 	signLen := 0
 	if sign {
 		signLen = 1
@@ -1116,13 +1130,15 @@ func fnzToNormalizedScientificAscii(out []byte, sign bool, qExp, digitLen int, d
 	if eExp < 0 {
 		expSignByte = '-'
 	}
-	expDigitLen := 1
+	var expDigitLen int
 	if eExpAbs >= 1000 {
 		expDigitLen = 4
 	} else if eExpAbs >= 100 {
 		expDigitLen = 3
 	} else if eExpAbs >= 10 {
 		expDigitLen = 2
+	} else {
+		expDigitLen = 1
 	}
 	totalLen := signLen + decimalPointLen + digitLen + expELen + expSignLen + expDigitLen
 	out[0] = '-'
@@ -1366,10 +1382,11 @@ func bid128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo
 	if isSignaling {
 		withoutPayload = snanPatternHi
 	}
+	signBits := uint64(0)
 	if sign {
-		withoutPayload |= signBit
+		signBits = signBit
 	}
-	return withoutPayload | payloadDw1, payloadDw0
+	return withoutPayload | signBits | payloadDw1, payloadDw0
 }
 
 // Pack a NaN into DPD128. The payload occupies the whole 110-bit trailing field as eleven
@@ -1387,10 +1404,11 @@ func dpd128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo
 	declets5Hi := decletsFromBin(tLo)
 	declets6Lo := decletsFromBin(binLo)
 
-	gField := uint64(0x1F) << 12
+	signalingBit := uint64(0)
 	if isSignaling {
-		gField |= 1 << 11
+		signalingBit = 1 << 11
 	}
+	gField := (uint64(0x1F) << 12) | signalingBit
 	signValue := uint64(0)
 	if sign {
 		signValue = 1
@@ -1432,7 +1450,7 @@ func coeffQExpFit(dw1, dw0 uint64, qExp int) bool {
 		return false
 	}
 	// at most 113 bits is necessarily below 10^34, since 2^113 > 10^34
-	if clz64(dw1) > 128-113 {
+	if bits.LeadingZeros64(dw1) > 128-113 {
 		return true
 	}
 	return dw1 < maxxCoeff34Hi || (dw1 == maxxCoeff34Hi && dw0 < maxxCoeff34Lo)
@@ -1566,13 +1584,7 @@ func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uin
 		}
 		// Step 2
 		if (dw1In | dw0In) == 0 {
-			qClamped := qExpIn
-			if qClamped > qMax {
-				qClamped = qMax
-			}
-			if qClamped < qMin {
-				qClamped = qMin
-			}
+			qClamped := max(min(qExpIn, qMax), qMin)
 			return setFinite(formatIsBid, sign, qClamped, 0, 0)
 		}
 	}
@@ -1805,10 +1817,7 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 	dw0 := accum19a
 	dw1 := uint64(0)
 	if significantDigitCount > 19 {
-		capped := significantDigitCount
-		if capped > 34 {
-			capped = 34
-		}
+		capped := min(significantDigitCount, 34)
 		dw1, dw0 = u128FmaPow10(accum19a, capped-19, accum19b)
 	}
 
@@ -1821,10 +1830,7 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 	if expSign {
 		signedExp = -exp
 	}
-	excessDigits := 0
-	if significantDigitCount > 34 {
-		excessDigits = significantDigitCount - 34
-	}
+	excessDigits := max(0, significantDigitCount-34)
 	qExp := signedExp - fractionalDigitCount + excessDigits
 	hi, lo = roundAndFinalizeFinite(formatIsBid, sign, qExp, dw1, dw0, residue)
 	return hi, lo, nil

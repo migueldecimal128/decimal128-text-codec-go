@@ -109,8 +109,10 @@ import (
  * closure -- and everything it would have computed -- is dead-code-eliminated.
  * A bare bool would evaluate the predicate even when the checks are off.
  * ------------------------------------------------------------------------- */
-// impossible aborts unconditionally. Go spells "does not return" as panic.
+
+// Unconditional abort marking unreachable code.
 func impossible(message string) {
+	// Go spells "does not return" as panic.
 	panic("decimal128-text-codec: impossible state: " + message)
 }
 
@@ -342,6 +344,10 @@ func Dpd128Parse(str string) (hi, lo uint64, err error) {
 	return parseInto(false, str)
 }
 
+// The encoding is written on both paths -- the encoding on success, the canonical positive
+// quiet NaN on failure -- so the caller never reads back what was there before the call. That
+// is why a failure is reported beside the value rather than in place of it: a caller who
+// discards the message still holds a legal IEEE 754-2019 datum.
 func parseInto(formatIsBid bool, str string) (hi, lo uint64, err error) {
 	hi, lo, err = encodeStringOrError(formatIsBid, str)
 	if err != nil {
@@ -518,7 +524,7 @@ var (
  * Low-level unsigned arithmetic
  * ---------------------------------------------------------------------- */
 
-// High 64 bits of the 128-bit product x * y.
+// Compute the high 64 bits of the 128-bit unsigned product x * y.
 func mulhi64(x, y uint64) uint64 {
 	hi, _ := bits.Mul64(x, y)
 	return hi
@@ -529,7 +535,8 @@ func clz64(v uint64) int {
 	return bits.LeadingZeros64(v)
 }
 
-// Bit length of a 128-bit value: highest set bit plus one, 0 for zero.
+// Compute the bit-length of a 128-bit unsigned value: the position of the highest set bit,
+// plus one. Returns 0 for the zero value.
 func calcBitLen128(dw1, dw0 uint64) int {
 	if dw1 != 0 {
 		return 128 - clz64(dw1)
@@ -540,13 +547,10 @@ func calcBitLen128(dw1, dw0 uint64) int {
 	return 0
 }
 
-/*
- * Decimal digit count of a 128-bit value.
- *
- * (bitLen * 1233) >> 12 is floor(bitLen * log10(2)), which is either the exact
- * digit count or one too small; a single unsigned compare against the
- * next-larger power of ten resolves the off-by-one.
- */
+// Compute the decimal digit count of a 128-bit unsigned value. Uses the standard log10/log2
+// approximation: for any non-zero bitLen, (bitLen * 1233) >> 12 is floor(bitLen * log10(2)),
+// which is either the exact digit count or one too small. A single unsigned 128-bit compare
+// against the next-larger power of 10 in pow10 resolves the off-by-one.
 func calcDigitLen128(dw1, dw0 uint64) int {
 	bitLen := calcBitLen128(dw1, dw0)
 	loDigitCount := (bitLen * 1233) >> 12
@@ -566,7 +570,8 @@ func calcDigitLen128(dw1, dw0 uint64) int {
 	return hiDigitCount
 }
 
-// Multiply a 64-bit value by 10^pow10 and add a, returning the 128-bit result.
+// Multiply a 64-bit unsigned value x by 10^pow10 and add a 64-bit integer a, producing the
+// 128-bit result.
 func u128FmaPow10(x uint64, pow10 int, a uint64) (outHi, outLo uint64) {
 	y := pow10Table[pow10<<1]
 	prodHi, prodLo := bits.Mul64(x, y)
@@ -578,14 +583,10 @@ func u128FmaPow10(x uint64, pow10 int, a uint64) (outHi, outLo uint64) {
  * The divide kernel
  * ---------------------------------------------------------------------- */
 
-/*
- * Divide a 113-bit value by 10^pow10 for pow10 in 1..9, returning the quotient
- * and the remainder.
- *
- * Table-free: 10^pow10 factors as 2^pow10 * 5^pow10, so the low pow10 bits
- * fall straight out as the low part of the remainder and the shifted value is
- * divided by 5^pow10 with two hardware 64-bit divides.
- */
+// Divide a 113-bit unsigned coefficient by 10^pow10 for pow10 in 1..9, producing the quotient
+// and the remainder. Factors 10^pow10 as 2^pow10 * 5^pow10: the low pow10 bits are extracted
+// directly as the low part of the remainder, then the shifted value is divided by 5^pow10
+// using two hardware 64-bit divides.
 func u113DivModPow10Max9(dwHi, dwLo uint64, pow10 int) (qHi, qLo, rem uint64) {
 	verify(func() bool { return pow10 >= 1 && pow10 <= 9 }, "pow10 is in the kernel's 1..9 range")
 	verify(func() bool { return clz64(dwHi) >= 15 }, "the dividend is at most 113 bits")
@@ -615,21 +616,25 @@ func u113DivModPow10Max9(dwHi, dwLo uint64, pow10 int) (qHi, qLo, rem uint64) {
  * Residue -- how much was discarded, relative to half a ulp
  * ---------------------------------------------------------------------- */
 
+// Classify a single discarded decimal digit (0..9) as exact, ltHalf, half, or gtHalf via
+// lookup in digitMap.
 func residueFromDecimalDigit(digit int) int {
 	return int((digitMap >> (digit << 1)) & 0x03)
 }
 
-/*
- * Combine a primary residue with a sticky one from less-significant digits,
- * round-bit-and-sticky-bit style: the sticky residue collapses to a single
- * nonzero bit which is OR'd into the low bit of the round residue.
- */
+// Combine a primary roundResidue with a stickyResidue from less-significant digits, in the
+// round-bit-and-sticky-bit style. The sticky residue is collapsed to a single "nonzero" bit
+// and OR'd into the low bit of the round residue.
 func residueMerge(roundResidue, stickyResidue int) int {
 	s := (stickyResidue & 1) | (stickyResidue >> 1)
 	return (roundResidue | s) & 0x03
 }
 
-// Classify a 128-bit value relative to half of 10^pow10.
+// Classify a 128-bit unsigned value relative to half of 10^pow10, returning one of exact,
+// ltHalf, half, or gtHalf. Used in the underflow boundary case where the entire coefficient is
+// being discarded by truncation: the residue is determined by where the coefficient falls
+// relative to half-of-the-truncation-divisor. Looks up 10^pow10 in the pow10 table, halves it
+// via a 128-bit shift right by 1, and compares against the input as an unsigned 128-bit value.
 func residueFromValuePow10(dw1, dw0 uint64, pow10 int) int {
 	if (dw1 | dw0) == 0 {
 		return exact
@@ -655,10 +660,9 @@ func residueFromValuePow10(dw1, dw0 uint64, pow10 int) int {
 	return tieHalf
 }
 
-/*
- * Divide a 128-bit coefficient by 10^truncationNeeded, in chunks of at most
- * nine digits, returning the quotient and the accumulated residue class.
- */
+// Divide a 128-bit unsigned coefficient by 10^truncationNeeded, producing the quotient and the
+// round-and-sticky residue class of what was discarded. Truncates in chunks of up to 9 digits
+// via u113DivModPow10Max9.
 func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uint64, scaleResidue int) {
 	verify(func() bool { return (dw1 | dw0) != 0 }, "the coefficient being scaled down is nonzero")
 	verify(func() bool {
@@ -693,15 +697,13 @@ func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uin
  * bcd2dpd) rather than lookup tables.
  * ------------------------------------------------------------------------ */
 
-/*
- * Decode a 10-bit declet (bits p q r s t u v w x y) into 0..999. Accepts the
- * 24 non-canonical declets as well as the 1000 canonical ones.
- *
- * A complement of t is spelled &^ here: on operands already reduced to 0 or 1
- * it agrees with ^, and Go's and-not says what is meant without complementing
- * 63 bits that are then masked away.
- */
+// Decode a 10-bit DPD declet (bits 9..0) into 0..999. Mapping: bit9..bit0 as p q r s t u v w x
+// y. Accepts the 24 non-canonical declets as well as the 1000 canonical ones, per Cowlishaw's
+// dpd2bcd.
 func dpdDecodeDeclet(declet uint64) uint64 {
+	// A complement of t is spelled &^ here: on operands already reduced to 0 or 1 it agrees
+	// with ^, and Go's and-not says what is meant without complementing 63 bits that are then
+	// masked away.
 	verify(func() bool { return declet <= 1023 }, "the declet is 10 bits")
 
 	if declet == 0 {
@@ -747,8 +749,10 @@ func dpdDecodeDeclet(declet uint64) uint64 {
 	return d2*100 + d1*10 + d0
 }
 
-// Encode 0..999 into a 10-bit declet. The inverse of dpdDecodeDeclet over the
-// canonical declets.
+// Encode 0..999 into a 10-bit DPD declet, per Cowlishaw's bcd2dpd. The inverse of
+// dpdDecodeDeclet over canonical declets. Non-canonical declets decode to a value that
+// re-encodes to the canonical declet for that value, so encode(decode(x)) == x only for
+// canonical x.
 func dpdEncodeDeclet(n uint64) uint64 {
 	verify(func() bool { return n <= 999 }, "the value fits three decimal digits")
 
@@ -797,11 +801,9 @@ func dpdEncodeDeclet(n uint64) uint64 {
 		(u << 4) | (v << 3) | (w << 2) | (x << 1) | y
 }
 
-/*
- * Decode up to seven packed declets into a binary integer. Declets are ten
- * bits each, least significant first; the topmost may be narrower, which is
- * how the coefficient's leading digit rides along -- 0..9 encodes to itself.
- */
+// Decode up to seven packed DPD declets into a binary integer. Declets are ten bits each,
+// least significant first. The topmost may be narrower than ten bits, which is how the
+// coefficient's leading digit is carried: 0..9 encodes to itself as a declet.
 func binFromDeclets(declets uint64) uint64 {
 	bin := uint64(0)
 	rest := declets
@@ -816,8 +818,8 @@ func binFromDeclets(declets uint64) uint64 {
 	return bin
 }
 
-// Encode a value of at most 18 digits into six packed declets, least
-// significant first. The inverse of binFromDeclets over that range.
+// Encode a binary integer of at most 18 digits into six packed declets, least significant
+// first. The inverse of binFromDeclets over that range.
 func decletsFromBin(bin uint64) uint64 {
 	verify(func() bool { return bin < tenPow18 }, "the value fits eighteen decimal digits")
 	rest := bin
@@ -836,13 +838,11 @@ func decletsFromBin(bin uint64) uint64 {
  * Rendering integers into ASCII
  * ---------------------------------------------------------------------- */
 
-/*
- * Render exactly 8 decimal digits of dw, ending at offMaxx. Zero-pads. The
- * caller guarantees dw < 10^8 and that the 8 bytes are inside the buffer.
- *
- * A binary cascade: one divide by 10^4 to split into halves, two by 10^2 to
- * split those into pairs, four by 10 for the digits.
- */
+// Render exactly 8 decimal digits of dw into ascii, ending at offMaxx. Caller must ensure dw <
+// 10^8; the function pads with leading zeros if dw has fewer than 8 significant digits.
+// Implemented as a binary cascade: / 10^4 once to split into two 4-digit halves, then / 10^2
+// twice to split each half into two 2-digit pairs, then / 10 four times to extract individual
+// digits. Always writes exactly 8 bytes at offsets offMaxx - 8 through offMaxx - 1.
 func render8DigitsBeforeIndex(dw uint64, ascii []byte, offMaxx int) {
 	abcd := mulhi64(dw, mU64Div1e4) >> sU64Div1e4
 	efgh := dw - (abcd * 10000)
@@ -875,10 +875,16 @@ func render8DigitsBeforeIndex(dw uint64, ascii []byte, offMaxx int) {
 	ascii[offMaxx-1] = byte('0' + h)
 }
 
-/*
- * Render exactly renderDigitCount digits of dw, ending at offMaxx, zero-padded.
- * Four digits per iteration while at least four remain, then one at a time.
- */
+// Render exactly renderDigitCount decimal digits of dw into ascii, ending at offMaxx. Pads
+// with leading zeros if dw has fewer significant digits than renderDigitCount. Two phases:
+//
+//   - While at least 4 digits remain: peel 4 digits per iteration via / 10^4 followed by a
+//     2-digit / 1-digit cascade.
+//   - For the remaining 0..3 digits: peel one digit at a time via / 10 through reciprocal
+//     multiplication.
+//
+// Always writes exactly renderDigitCount bytes at offsets offMaxx - renderDigitCount through
+// offMaxx - 1.
 func renderTailDigitsBeforeIndex(renderDigitCount int, dw uint64, ascii []byte, offMaxx int) {
 	t := dw
 	remainingDigitCount := renderDigitCount
@@ -911,15 +917,19 @@ func renderTailDigitsBeforeIndex(renderDigitCount int, dw uint64, ascii []byte, 
 	verify(func() bool { return offMaxx-ib == renderDigitCount }, "exactly renderDigitCount bytes were written")
 }
 
-/*
- * Render a 128-bit value as digitPrintCount decimal digits, ending at
- * off + digitPrintCount.
- *
- * Three phases: while the high word is live, peel 8 digits per iteration via
- * three divides by 10^8 across rotating 96-bit chunks; once it fits in 64
- * bits, one divide by 10^8 per 8 digits; then the 1..7 leftover digits.
- */
+// Render a 128-bit unsigned integer as digitPrintCount decimal digits into ascii, ending at
+// offset off + digitPrintCount. Three phases:
+//
+//   - While dw1T != 0: peel 8 digits per outer iteration via three / 10^8 divisions on rotating
+//     96-bit chunks, using mulhi64 for the high half of each multi-word divide.
+//   - Once the value fits in 64 bits: peel 8 digits at a time via a single / 10^8 per iteration.
+//   - For 1..7 leftover digits: delegate to renderTailDigitsBeforeIndex.
+//
+// Each 8-digit chunk is rendered by render8DigitsBeforeIndex. The caller must have allocated a
+// buffer with at least off + digitPrintCount bytes, and is responsible for any leading-zero
+// padding outside the rendered range.
 func u128ToAscii(digitPrintCount int, dw1, dw0 uint64, ascii []byte, off int) int {
+	// Returns digitPrintCount, unchanged from the input.
 	dw1T := dw1
 	dw0T := dw0
 	ich := off + digitPrintCount
@@ -1039,7 +1049,8 @@ func zerAscii(out []byte, sign bool, qExp int) int {
 	return len(strconv.AppendInt(out[:baseLen], int64(qExp), 10))
 }
 
-// qExp == 0: a plain integer, no radix point and no exponent.
+// Format a finite non-zero value with qExp == 0 as a plain integer sequence: no radix point,
+// no exponent.
 func fnzToIntegerAscii(out []byte, sign bool, digitLen int, dw1, dw0 uint64) int {
 	verify(func() bool { return digitLen > 0 }, "a finite nonzero value has at least one digit")
 	signLen := 0
@@ -1052,10 +1063,10 @@ func fnzToIntegerAscii(out []byte, sign bool, digitLen int, dw1, dw0 uint64) int
 	return totalLen
 }
 
-/*
- * Fixed-point form: leading zeros, then the coefficient digits shifted right
- * by one position to make room for the radix point.
- */
+// Format a finite non-zero value in fixed-point notation, with an explicit radix point and the
+// appropriate number of leading zeros -- "0.00012345". Renders the coefficient digits, then
+// shifts the trailing digits right by one position to open a slot for the radix point. Leading
+// zeros are written directly into the buffer before the digits.
 func fnzToDecimalPointAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 uint64) int {
 	digitsRightOfDecimal := -qExp
 	leadingZeroCount := 1 + digitsRightOfDecimal - digitLen
@@ -1084,10 +1095,11 @@ func fnzToDecimalPointAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 
 	return totalLen
 }
 
-/*
- * Normalized scientific form. The exponent sign is always written, per the
- * GDAS to-scientific-string form: 1.234E+5, never 1.234E5.
- */
+// Format a finite non-zero value in normalized scientific notation -- "1.234E+5",
+// "-9.99E-200". Renders the coefficient digits, inserts a radix point after the leading digit
+// when there is more than one, then appends E, the exponent sign and the absolute exponent.
+// The sign is always written: + for non-negative exponents, - for negative, per the GDAS
+// to-scientific-string form.
 func fnzToNormalizedScientificAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 uint64) int {
 	verify(func() bool { return digitLen > 0 }, "a finite nonzero value has at least one digit")
 	eExp := qExp + (digitLen - 1)
@@ -1131,11 +1143,9 @@ func fnzToNormalizedScientificAscii(out []byte, sign bool, qExp, digitLen int, d
 	return totalLen
 }
 
-/*
- * Finite non-zero: pick the form. Integer when the quantum exponent is zero,
- * fixed-point when it is negative and the adjusted exponent is at least -6,
- * scientific otherwise -- the GDAS auto-select rule.
- */
+// Finite non-zero: pick the form. Integer when the quantum exponent is zero, fixed-point when
+// it is negative and the adjusted exponent is at least -6, scientific otherwise -- the GDAS
+// auto-select rule.
 func fnzAscii(out []byte, sign bool, qExp int, dw1, dw0 uint64) int {
 	digitLen := calcDigitLen128(dw1, dw0)
 	eExp := qExp + (digitLen - 1)
@@ -1152,7 +1162,9 @@ func fnzAscii(out []byte, sign bool, qExp int, dw1, dw0 uint64) int {
  * bits -> text
  * ---------------------------------------------------------------------- */
 
-// Unpack a BID128 encoding, per IEEE 754-2019 3.5.2, and render it.
+// Render a BID128 encoding into the caller's buffer. Field extraction follows IEEE 754-2019
+// section 3.5.2; the class it lands on -- Infinity, NaN (quiet or signaling, with optional
+// payload), zero (canonical or non-canonical), or finite non-zero -- picks the leaf renderer.
 func decodeBid128toAscii(out []byte, bid128Hi, bid128Lo uint64) int {
 	verify(func() bool { return 1+w5+tWidth == 128 }, "the field widths tile the encoding")
 
@@ -1205,7 +1217,9 @@ func decodeBid128toAscii(out []byte, bid128Hi, bid128Lo uint64) int {
 	return fnzAscii(out, sign, qExp, dw1, dw0)
 }
 
-// Unpack a DPD128 encoding and hand the pieces to the same renderers.
+// Render a DPD128 encoding into the caller's buffer. The peer of decodeBid128toAscii: both
+// reduce an encoding to (sign, qExp, coefficient) and then dispatch to the same leaf
+// renderers, which have never seen an interchange format.
 func decodeDpd128toAscii(out []byte, dpd128Hi, dpd128Lo uint64) int {
 	const w = 12 // exponent continuation width
 
@@ -1282,6 +1296,10 @@ func decodeDpd128toAscii(out []byte, dpd128Hi, dpd128Lo uint64) int {
  * region -- is format-neutral; the two formats diverge only here.
  * ------------------------------------------------------------------------ */
 
+// Pack the sign, biased quantum exponent, and 113-bit coefficient into the BID128 encoding.
+// Always uses the short-form encoding (combination field top bits not 11), which is correct
+// for any canonical coefficient whose top 3 bits fit in 0..7. Preconditions: the exponent must
+// be in [-6176, 6111] and the coefficient must have at most 34 decimal digits.
 func bid128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	verify(func() bool { return qExp >= qMin && qExp <= qMax }, "the quantum exponent is in range")
 	verify(func() bool { return calcDigitLen128(dw1, dw0) <= 34 }, "the coefficient is at most 34 digits")
@@ -1294,15 +1312,12 @@ func bid128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	return s | g | dw1, dw0
 }
 
-/*
- * Pack a finite value into DPD128: the same sign and the same 14-bit biased
- * exponent as BID, and a coefficient of the same 34 digits laid out as a
- * leading digit in the combination field plus eleven declets.
- *
- * The leading digit cannot be packed independently of the exponent -- DPD puts
- * it in the same five-bit prefix as the exponent's top two bits -- so unlike
- * BID there is no shared sign-and-exponent step to factor out.
- */
+// Pack a finite value into DPD128. The peer of bid128SetFinite: same inputs, same sign bit,
+// same 14-bit biased exponent, and a coefficient of the same 34 digits -- laid out as a
+// leading digit carried in the combination field plus eleven declets. The leading digit cannot
+// be packed independently of the exponent: DPD puts it in the same five-bit prefix as the
+// exponent's top two bits, so unlike BID there is no shared "pack sign and exponent" step to
+// factor out.
 func dpd128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	verify(func() bool { return qExp >= qMin && qExp <= qMax }, "the quantum exponent is in range")
 	verify(func() bool { return calcDigitLen128(dw1, dw0) <= 34 }, "the coefficient is at most 34 digits")
@@ -1340,6 +1355,10 @@ func dpd128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	return (signCombo << 46) | (declets5Hi >> 4), (declets5Hi << 60) | declets6Lo
 }
 
+// Pack a finite value into whichever interchange format the caller asked for. BID and DPD are
+// peers: both carry the same sign, the same 14-bit biased exponent and the same 34-digit
+// coefficient, and differ only in how that coefficient is laid out. Everything upstream of
+// this point -- rounding, clamping and the underflow region -- is format-neutral.
 func setFinite(formatIsBid, sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	if formatIsBid {
 		return bid128SetFinite(sign, qExp, dw1, dw0)
@@ -1358,12 +1377,9 @@ func bid128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo
 	return withoutPayload | payloadDw1, payloadDw0
 }
 
-/*
- * Pack a NaN into DPD128. The payload occupies the whole 110-bit trailing
- * field as eleven declets -- 33 digits, with no leading digit in the
- * combination field, since G0..G4 are fixed at 11111 and G5 carries the
- * signaling flag.
- */
+// Pack a NaN into DPD128. The payload occupies the whole 110-bit trailing field as eleven
+// declets -- 33 digits, with no leading digit in the combination field, since G0..G4 are fixed
+// at 11111 and G5 carries the signaling flag.
 func dpd128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo uint64) {
 	verify(func() bool {
 		return calcDigitLen128(payloadDw1, payloadDw0) <= 33
@@ -1388,6 +1404,10 @@ func dpd128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo
 	return (signCombo << 46) | (declets5Hi >> 4), (declets5Hi << 60) | declets6Lo
 }
 
+// Pack a NaN into whichever interchange format the caller asked for. A NaN payload is a
+// coefficient, so the formats diverge here exactly as they do for finite values: BID keeps it
+// as a binary integer, DPD as declets. Infinity by contrast has no coefficient, which is why
+// it is byte-identical in both and needs no such split.
 func setNaN(formatIsBid, sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo uint64) {
 	if formatIsBid {
 		return bid128SetNaN(sign, isSignaling, payloadDw1, payloadDw0)
@@ -1399,6 +1419,7 @@ func setNaN(formatIsBid, sign, isSignaling bool, payloadDw1, payloadDw0 uint64) 
  * Finalize: rounding, clamping, underflow
  * ---------------------------------------------------------------------- */
 
+// Encode Infinity (or -Infinity).
 func finalizeOverflow(sign bool) (hi, lo uint64) {
 	s := uint64(0)
 	if sign {
@@ -1407,7 +1428,10 @@ func finalizeOverflow(sign bool) (hi, lo uint64) {
 	return s | infPatternHi, 0
 }
 
-// Does this coefficient/exponent pair fit as a canonical encoding?
+// Test whether a coefficient/exponent pair fits as a canonical encoding: exponent in [-6176,
+// 6111] and coefficient in [0, 10^34). Fast path uses the leading-zero bit count of the high
+// word to cheaply confirm the coefficient has at most 113 bits, in which case it is
+// necessarily less than 10^34 (since 2^113 > 10^34). Slow path compares against 10^34.
 func coeffQExpFit(dw1, dw0 uint64, qExp int) bool {
 	if qExp < qMin || qExp > qMax {
 		return false
@@ -1419,11 +1443,12 @@ func coeffQExpFit(dw1, dw0 uint64, qExp int) bool {
 	return dw1 < maxxCoeff34Hi || (dw1 == maxxCoeff34Hi && dw0 < maxxCoeff34Lo)
 }
 
-/*
- * A finite value whose quantum exponent exceeds qMax but whose coefficient has
- * leading capacity: absorb the excess into the coefficient, bringing the
- * exponent down to exactly qMax without changing the value.
- */
+// Encode a finite value whose natural quantum exponent exceeds qMax (6111) but whose
+// coefficient has enough leading capacity to absorb the excess. Multiplies the coefficient by
+// 10^qExcess (where qExcess is qExp minus 6111), reducing the exponent to exactly 6111. This
+// preserves the value while bringing the encoding into representable range. Caller must have
+// verified that the coefficient has enough room (digitLen + qExcess <= 34); this function
+// asserts the invariant and produces the clamped encoding.
 func finalizeClamping(formatIsBid, sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	qExcess := qExp - qMax
 	verify(func() bool {
@@ -1443,12 +1468,12 @@ func finalizeClamping(formatIsBid, sign bool, qExp int, dw1, dw0 uint64) (hi, lo
 	return setFinite(formatIsBid, sign, qMax, dw1Scaled, dw0Scaled)
 }
 
-/*
- * The underflow boundary: the coefficient's most significant digit sits
- * exactly one position right of the representable range, so the coefficient
- * itself decides the rounding. Under ties-to-even the outcome is zero unless
- * the total residue is greater than half, zero being even.
- */
+// Handle the underflow boundary case where the most-significant digit of the coefficient sits
+// exactly one position to the right of the representable range. The coefficient value itself
+// determines rounding: comparing the coefficient against (10^digitLen) / 2 yields the residue
+// class. Combined with any incoming residue, this drives a roundTiesToEven decision between
+// zero (always even, the default outcome) and 1 ulp (the smallest subnormal, only when total
+// residue is gtHalf).
 func finalizeUnderflowBoundary(formatIsBid, sign bool, dw1, dw0 uint64, residueIn int) (hi, lo uint64) {
 	digitLen := calcDigitLen128(dw1, dw0)
 	verify(func() bool { return digitLen != 0 }, "the boundary coefficient is nonzero")
@@ -1461,8 +1486,8 @@ func finalizeUnderflowBoundary(formatIsBid, sign bool, dw1, dw0 uint64, residueI
 	return setFinite(formatIsBid, sign, qMin, 0, coeff)
 }
 
-// Representable as a subnormal: truncate to the minimum exponent, keeping
-// what precision survives, and round what is left.
+// Representable as a subnormal: truncate to the minimum exponent, keeping what precision
+// survives, and round what is left.
 func finalizeSubnormal(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uint64, residueIn int) (hi, lo uint64) {
 	truncationNeeded := qMin - qExpIn
 	verify(func() bool {
@@ -1488,8 +1513,14 @@ func finalizeSubnormal(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uint64, 
 	return setFinite(formatIsBid, sign, qExpT, dw1T, dw0T)
 }
 
-// Dispatch the three underflow cases: swamped to zero, the exact boundary,
-// and the subnormal region.
+// Dispatch underflow handling for a value whose exponent is below Emin (-6176). Three cases:
+//
+//   - Truncation needed exceeds the digit count: result is zero (the value is below half the
+//     smallest subnormal).
+//   - Truncation equals the digit count: boundary case where the leading digit of the
+//     coefficient determines rounding.
+//   - Truncation is less than the digit count: representable as a subnormal; some precision is
+//     preserved, with rounding.
 func finalizeUnderflowRegion(formatIsBid, sign bool, qExp int, dw1, dw0 uint64, residue int) (hi, lo uint64) {
 	// IEEE 754-2019 7.5 Underflow -- the subnormal region
 	verify(func() bool { return qExp < qMin }, "the exponent is below the minimum")
@@ -1506,18 +1537,32 @@ func finalizeUnderflowRegion(formatIsBid, sign bool, qExp int, dw1, dw0 uint64, 
 	}
 }
 
-/*
- * Round a parsed coefficient/exponent pair to a canonical encoding, under
- * ties-to-even, and pack it.
- *
- *  1. fast path -- already in range and no rounding to do
- *  2. a zero coefficient with an out-of-range exponent clamps
- *  3. (special values never arrive here)
- *  4. underflow, when the exponent is below the minimum
- *  5. truncate to 34 digits -- REMOVED as unreachable, see the note in the body
- *  6. round, and renormalize if the coefficient rolls over to 10^34
- *  7. overflow to Infinity, or clamp near Emax
- */
+// Round and finalize a finite parsed coefficient/exponent pair into its encoding. Implements
+// roundTiesToEven rounding with full handling of the decimal128 boundary conditions: oversized
+// coefficient, underflow to subnormal or zero, overflow to infinity, and the clamped-near-Emax
+// region where a finite value with too-large quantum exponent can be representable by
+// absorbing the excess into the coefficient.
+//
+// Step 1 (fast path): if the input already fits within precision and range and no rounding is
+// required (residue <= ltHalf, or half with an even retained low bit), encode and return
+// immediately. This picks up the vast majority of cases.
+//
+// Step 2 (zero coefficient): zeros that are out of qExp range get clamped to the valid range.
+//
+// Step 3 (special values): not applicable here -- special values are handled by callers before
+// reaching this function.
+//
+// Step 4 (underflow): if the exponent is below Emin, divert to finalizeUnderflowRegion for
+// subnormal handling.
+//
+// Step 5 (precision truncation): REMOVED as unreachable from a codec's callers -- see the note
+// in the body, which also states what would have to change for it to be needed again.
+//
+// Step 6 (rounding): apply roundTiesToEven. If rounding causes the coefficient to roll over to
+// 10^34, normalize to 10^33 and increment the exponent.
+//
+// Step 7 (overflow / clamping): if the exponent exceeds Emax, either absorb the excess into
+// the coefficient (clamping near Emax) or overflow to infinity.
 func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uint64, residueIn int) (hi, lo uint64) {
 	// Step 1
 	if residueIn <= ltHalf || (residueIn == tieHalf && (dw0In&1) == 0) {
@@ -1611,42 +1656,38 @@ func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uin
  * text -> bits
  * ---------------------------------------------------------------------- */
 
-/*
- * The code of the byte at index, or -1 past the end of the string.
- *
- * The parsers walk the input as byte codes, so end-of-input is one more code
- * value rather than a bound test at every read. -1 is not a byte, so a NUL in
- * the string stays an ordinary -- and invalid -- input byte rather than
- * doubling as the terminator: a Go string carries its own length and can hold
- * one, and it is rejected.
- */
+// The code of the character at index, or -1 past the end of the input. The parsers walk the
+// input as character codes, so end-of-input is one more code value rather than a bound test at
+// every read.
 func codeAt(str string, index int) int {
+	// -1 is not a byte, so a NUL in the string stays an ordinary -- and invalid -- input byte
+	// rather than doubling as the terminator: a Go string carries its own length and can hold
+	// one, and it is rejected.
 	if index >= 0 && index < len(str) {
 		return int(str[index])
 	}
 	return -1
 }
 
-// The digit test, spelled out once. unicode.IsDigit takes a rune and is
-// Unicode-aware, neither of which suits the int the reader yields.
+// The digit test, spelled out once: true for '0' through '9' and nothing else.
 func isDigit(ch int) bool {
+	// unicode.IsDigit takes a rune and is Unicode-aware, neither of which suits the int the
+	// reader yields.
 	return ch >= '0' && ch <= '9'
 }
 
-/*
- * Parse a finite numeral: optional radix point, optional E exponent, any
- * number of digits.
- *
- * Coefficients with more than 34 significant digits are accepted; leading
- * zeros are flushed, and the digits past 34 are tracked as residue for the
- * ties-to-even rounding that follows. Exponent magnitudes clamp to 9999,
- * which is enough for finalize to detect overflow or underflow.
- *
- * Leading zeros can be flushed branchlessly by coercing a comparison to an
- * integer; Go has no bool-to-int conversion, so the two counters below say the
- * same thing with an if.
- */
+// Parse a finite decimal numeral and produce the corresponding encoding. Accepts an optional
+// decimal point, an optional E/e exponent (with optional +/- sign), and any number of
+// significant digits. Coefficients with more than 34 significant digits are accepted; leading
+// zeros before a non-zero digit are flushed; the digits past 34 are properly tracked as
+// residue for subsequent roundTiesToEven rounding. Excess exponent magnitudes are clamped to
+// 9999, which is sufficient for the rounding logic to detect overflow or underflow.
+//
+// Sign is taken from the sign parameter (already consumed by the dispatcher); the leading
+// character chFirst is the first digit or . and is processed by the main loop.
 func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, startPos int) (hi, lo uint64, err error) {
+	// Leading zeros can be flushed branchlessly by coercing a comparison to an integer; Go has
+	// no bool-to-int conversion, so the two counters below say the same thing with an if.
 	pos := startPos
 	residue := exact
 
@@ -1794,7 +1835,8 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 	return hi, lo, nil
 }
 
-// Parse Infinity, or its three-letter abbreviation Inf, case-insensitively.
+// Parse the keyword Infinity (or its 3-letter abbreviation Inf), case-insensitively, and
+// produce the corresponding encoding. Any other input is rejected.
 func parseInfinityText(sign bool, chFirst int, str string, startPos int) (hi, lo uint64, err error) {
 	pos := startPos
 	ch := chFirst
@@ -1824,25 +1866,22 @@ func parseInfinityText(sign bool, chFirst int, str string, startPos int) (hi, lo
 	return infPatternHi | s, 0, nil
 }
 
-/*
- * Parse NaN, qNaN or sNaN, case-insensitively, with an optional payload of
- * decimal digits. A payload of 34 or more digits AS WRITTEN is non-canonical
- * and reads as zero, per IEEE 754-2019 3.5.2.
- *
- * The payload may be written bare (NaN123) or enclosed in parentheses
- * (NaN(123)). The parenthesised form is positional and balanced: the '(' must
- * follow the word immediately, at least one digit must appear, and the ')'
- * must be the last character of the input. So NaN(1)2(3), NaN(1, NaN(1] and
- * NaN() are all rejected, and NaN[1] and NaN{1} are not this form at all.
- *
- * This spelling exists because the platform's own strtod reads
- * NAN(n-char-sequence), so it reaches a caller from the platform
- * itself -- Go's strconv.ParseFloat does not read it, but it is part of the
- * grammar accepted here. The resemblance to
- * strtod stops at the parentheses: its sequence is letters, digits and
- * underscores read as an implementation-defined integer, while a decimal128
- * payload is decimal digits.
- */
+// Parse NaN, qNaN, or sNaN (case-insensitive) with an optional decimal payload, and produce
+// the corresponding encoding. Payloads of 34+ digits AS WRITTEN are non-canonical and produce
+// a zero payload per IEEE 754-2019 section 3.5.2.
+//
+// The payload may be written bare (NaN123) or enclosed in parentheses (NaN(123)). The
+// parenthesised form is positional and balanced: the ( must follow the word immediately, at
+// least one digit must appear, and the ) must be the last character of the input. So
+// NaN(1)2(3), NaN(1, NaN(1] and NaN() are all rejected, and NaN[1] / NaN{1} are not this form
+// at all.
+//
+// The reason this spelling exists at all is that the platform's own strtod reads
+// NAN(n-char-sequence), so the spelling reaches a caller from the platform itself. The
+// resemblance stops at the parentheses -- strtod's sequence is letters, digits and underscores
+// read as an implementation-defined integer (NAN(abc) and NAN(0x1c8) are legal there), while a
+// decimal128 payload is decimal digits. This is a paren-tolerant spelling of our own payload
+// syntax, not strtod's.
 func parseNanText(formatIsBid, sign bool, chFirst int, str string, startPos int) (hi, lo uint64, err error) {
 	pos := startPos
 	ch := chFirst
@@ -1919,7 +1958,10 @@ func parseNanText(formatIsBid, sign bool, chFirst int, str string, startPos int)
 	return hi, lo, nil
 }
 
-// Read the optional sign, then dispatch on the leading character.
+// Top-level dispatcher for parsing a decimal character sequence into an encoding. Reads
+// optional sign, then dispatches by leading character to the finite-value, infinity, or NaN
+// parser. The leading character is also passed through to the dispatched parser so it doesn't
+// have to re-read what the dispatcher already consumed.
 func encodeStringOrError(formatIsBid bool, str string) (hi, lo uint64, err error) {
 	pos := 0
 	chFirst := codeAt(str, pos)

@@ -666,7 +666,7 @@ func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uin
 	dw1T := dw1
 	dw0T := dw0
 	digitsRemaining := truncationNeeded
-	for {
+	for digitsRemaining > 0 {
 		stepPow10 := digitsRemaining
 		if stepPow10 > 9 {
 			stepPow10 = 9
@@ -676,9 +676,6 @@ func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uin
 		stepResidue := residueFromValuePow10(0, rem, stepPow10)
 		scaleResidue = residueMerge(stepResidue, scaleResidue)
 		digitsRemaining -= stepPow10
-		if digitsRemaining <= 0 {
-			break
-		}
 	}
 	return dw1T, dw0T, scaleResidue
 }
@@ -904,10 +901,10 @@ func renderTailDigitsBeforeIndex(renderDigitCount int, dw uint64, ascii []byte, 
 	for remainingDigitCount > 0 {
 		divTen := (t * mU32Div1e1) >> sU32Div1e1
 		digit := t - (divTen * 10)
-		ib--
+		ib -= 1
 		ascii[ib] = byte('0' + digit)
 		t = divTen
-		remainingDigitCount--
+		remainingDigitCount -= 1
 	}
 	verify("exactly renderDigitCount bytes were written", func() bool { return offMaxx-ib == renderDigitCount })
 }
@@ -1070,12 +1067,16 @@ func fnzToDecimalPointAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 
 	decimalPointLen := 1
 	totalLen := signLen + leadingZeroCount + decimalPointLen + digitLen
 	out[0] = '-'
-	for i := signLen; i <= leadingZeroCount; i++ { // one extra, overwritten below
+	i := signLen
+	for i <= leadingZeroCount { // one extra, overwritten below
 		out[i] = '0'
+		i += 1
 	}
 	u128ToAscii(digitLen, dw1, dw0, out, signLen+leadingZeroCount)
-	for i := totalLen - 1; i >= totalLen-digitsRightOfDecimal; i-- {
-		out[i] = out[i-1]
+	j := totalLen - 1
+	for j >= totalLen-digitsRightOfDecimal {
+		out[j] = out[j-1]
+		j -= 1
 	}
 	out[totalLen-digitsRightOfDecimal-1] = '.'
 	return totalLen
@@ -1107,12 +1108,11 @@ func fnzToNormalizedScientificAscii(out []byte, sign bool, qExp, digitLen int, d
 		expSignByte = '-'
 	}
 	expDigitLen := 1
-	switch {
-	case eExpAbs >= 1000:
+	if eExpAbs >= 1000 {
 		expDigitLen = 4
-	case eExpAbs >= 100:
+	} else if eExpAbs >= 100 {
 		expDigitLen = 3
-	case eExpAbs >= 10:
+	} else if eExpAbs >= 10 {
 		expDigitLen = 2
 	}
 	totalLen := signLen + decimalPointLen + digitLen + expELen + expSignLen + expDigitLen
@@ -1168,22 +1168,21 @@ func decodeBid128toAscii(out []byte, bid128Hi, bid128Lo uint64) int {
 	var coeffHi uint64
 	var qExp int
 
-	switch {
-	case (combination >> (w5 - 2)) != 0x3:
+	if (combination >> (w5 - 2)) != 0x3 {
 		// G0 G1 is 00, 01 or 10: the exponent is the top of the field and the
 		// coefficient's three high bits are the bottom of it.
 		biasedExponentE := combination >> 3
 		qExp = biasedExponentE - bias
 		coeffHi = uint64(combination & 0x07)
-	case (combination >> (w5 - 4)) != 0xF:
+	} else if (combination >> (w5 - 4)) != 0xF {
 		// G0 G1 is 11 and G2 G3 is not: the coefficient's high bits are
 		// 8 + Gw+4, and the exponent shifts down by two.
 		biasedExponentE := (combination >> 1) & ((1 << (w5 - 5 + 2)) - 1)
 		qExp = biasedExponentE - bias
 		coeffHi = 8 + uint64(combination&1)
-	case (combination >> (w5 - 5)) == 0x1E:
+	} else if (combination >> (w5 - 5)) == 0x1E {
 		return infAscii(out, sign)
-	default:
+	} else {
 		verify("the remaining combination field is the NaN pattern", func() bool {
 			return (combination >> (w5 - 5)) == 0x1F
 		})
@@ -1225,20 +1224,19 @@ func decodeDpd128toAscii(out []byte, dpd128Hi, dpd128Lo uint64) int {
 	isNaN := false
 	isSignaling := false
 
-	switch {
-	case (combination >> (w5 - 2)) != 0x3:
+	if (combination >> (w5 - 2)) != 0x3 {
 		// leading digit 0..7, exponent MSBs in G0 G1
 		expMSB := combination >> (w5 - 2)
 		qExp = ((expMSB << w) | expContinuation) - bias
 		d0 = uint64((combination >> w) & 0x7)
-	case (combination >> (w5 - 4)) != 0xF:
+	} else if (combination >> (w5 - 4)) != 0xF {
 		// leading digit 8 or 9, exponent MSBs displaced into G2 G3
 		expMSB := (combination >> (w5 - 4)) & 0x3
 		qExp = ((expMSB << w) | expContinuation) - bias
 		d0 = 8 + uint64((combination>>w)&0x1)
-	case (combination >> (w5 - 5)) == 0x1E:
+	} else if (combination >> (w5 - 5)) == 0x1E {
 		return infAscii(out, sign)
-	default:
+	} else {
 		verify("the remaining combination field is the NaN pattern", func() bool {
 			return (combination >> (w5 - 5)) == 0x1F
 		})
@@ -1475,14 +1473,14 @@ func finalizeSubnormal(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uint64, 
 
 	roundUp := (totalResidue == gtHalf) || (totalResidue == tieHalf && (dw0T&1) != 0)
 	if roundUp {
-		dw0T++
+		dw0T += 1
 		if dw0T == 0 {
-			dw1T++
+			dw1T += 1
 		}
 		if dw1T == maxxCoeff34Hi && dw0T == maxxCoeff34Lo {
 			dw1T = minPrecision34CoeffHi
 			dw0T = minPrecision34CoeffLo
-			qExpT++
+			qExpT += 1
 		}
 	}
 	return setFinite(formatIsBid, sign, qExpT, dw1T, dw0T)
@@ -1496,13 +1494,12 @@ func finalizeUnderflowRegion(formatIsBid, sign bool, qExp int, dw1, dw0 uint64, 
 	truncationNeeded := qMin - qExp
 	digitLen := calcDigitLen128(dw1, dw0)
 	verify("the coefficient is at most 34 digits", func() bool { return digitLen <= 34 })
-	switch {
-	case truncationNeeded > digitLen:
+	if truncationNeeded > digitLen {
 		// below half the smallest subnormal: zero, and always inexact
 		return roundAndFinalizeFinite(formatIsBid, sign, qMin, 0, 0, ltHalf)
-	case truncationNeeded == digitLen:
+	} else if truncationNeeded == digitLen {
 		return finalizeUnderflowBoundary(formatIsBid, sign, dw1, dw0, residue)
-	default:
+	} else {
 		return finalizeSubnormal(formatIsBid, sign, qExp, dw1, dw0, residue)
 	}
 }
@@ -1583,14 +1580,14 @@ func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uin
 	// Step 6 -- ties-to-even, the only rounding this codec has
 	applyRounding := (totalResidue == gtHalf) || (totalResidue == tieHalf && (dw0&1) != 0)
 	if applyRounding {
-		dw0++
+		dw0 += 1
 		if dw0 == 0 {
-			dw1++
+			dw1 += 1
 		}
 		if dw1 == maxxCoeff34Hi && dw0 == maxxCoeff34Lo {
 			dw1 = minPrecision34CoeffHi
 			dw0 = minPrecision34CoeffLo
-			qExp++
+			qExp += 1
 		}
 	}
 
@@ -1620,9 +1617,6 @@ func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uin
  * the string stays an ordinary -- and invalid -- input byte rather than
  * doubling as the terminator: a Go string carries its own length and can hold
  * one, and it is rejected.
- *
- * In Go ++ is a statement rather than an expression, so the advance is its own
- * line at each call rather than riding in the index.
  */
 func codeAt(str string, index int) int {
 	if index >= 0 && index < len(str) {
@@ -1671,36 +1665,34 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 	exp := 0
 
 	for isDigit(ch) || ch == '.' || ch == '_' {
-		switch {
-		case isDigit(ch):
+		if isDigit(ch) {
 			d := ch - '0'
 			hasCoefficientDigit = true
 			// count while flushing leading zeros
 			if (significantDigitCount | d) != 0 {
-				significantDigitCount++
+				significantDigitCount += 1
 			}
-			switch {
-			case significantDigitCount <= 19:
+			if significantDigitCount <= 19 {
 				accum19a = (accum19a * 10) + uint64(d)
-			case significantDigitCount <= 34:
+			} else if significantDigitCount <= 34 {
 				accum19b = (accum19b * 10) + uint64(d)
-			case significantDigitCount == 34+1:
+			} else if significantDigitCount == 34+1 {
 				residue = residueFromDecimalDigit(d)
-			default:
+			} else {
 				residue = residueMerge(residue, residueFromDecimalDigit(d))
 			}
 			if hasDot {
-				fractionalDigitCount++
+				fractionalDigitCount += 1
 			}
 			prevWasDigit = true
 			afterUnderscore = false
-		case ch == '_':
+		} else if ch == '_' {
 			if !prevWasDigit {
 				return 0, 0, errUnderscoreLocation
 			}
 			prevWasDigit = false
 			afterUnderscore = true
-		default: // '.'
+		} else { // '.'
 			if afterUnderscore {
 				return 0, 0, errUnderscoreLocation
 			}
@@ -1711,7 +1703,7 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 			prevWasDigit = false
 		}
 		ch = codeAt(str, pos)
-		pos++
+		pos += 1
 	}
 	if afterUnderscore {
 		return 0, 0, errUnderscoreLocation
@@ -1722,11 +1714,11 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 	// this path has at least one digit
 	if ch == 'E' || ch == 'e' {
 		ch = codeAt(str, pos)
-		pos++
+		pos += 1
 		if ch == '+' || ch == '-' {
 			expSign = (ch == '-')
 			ch = codeAt(str, pos)
-			pos++
+			pos += 1
 		}
 		hasExpDigit := false
 		expSignificantDigitCount := 0
@@ -1744,7 +1736,7 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 				eDigit := ch - '0'
 				// count while flushing leading zeros
 				if (expSignificantDigitCount | eDigit) != 0 {
-					expSignificantDigitCount++
+					expSignificantDigitCount += 1
 				}
 				// A long exponent field runs this past the width of an int and
 				// wraps, which Go defines and this code relies on: the value is
@@ -1755,7 +1747,7 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 				afterUnderscore = false
 			}
 			ch = codeAt(str, pos)
-			pos++
+			pos += 1
 		}
 		if afterUnderscore {
 			return 0, 0, errUnderscoreLocation
@@ -1806,7 +1798,8 @@ func parseInfinityText(sign bool, chFirst int, str string, startPos int) (hi, lo
 	ch := chFirst
 	chPrevCode := 0
 	const target = "infinity"
-	for i := 0; i < 8; i++ {
+	i := 0
+	for i < 8 {
 		targetCode := int(target[i])
 		if (ch | 0x20) != targetCode {
 			if ch == -1 {
@@ -1816,7 +1809,8 @@ func parseInfinityText(sign bool, chFirst int, str string, startPos int) (hi, lo
 		}
 		chPrevCode = ch | 0x20
 		ch = codeAt(str, pos)
-		pos++
+		pos += 1
+		i += 1
 	}
 	if ch != -1 || (chPrevCode != 'f' && chPrevCode != 'y') {
 		return 0, 0, errParsingInfinity
@@ -1854,7 +1848,7 @@ func parseNanText(formatIsBid, sign bool, chFirst int, str string, startPos int)
 	hasQ := (ch | 0x20) == 'q'
 	if hasQ || hasS {
 		ch = codeAt(str, pos)
-		pos++
+		pos += 1
 	}
 	if ((ch | 0x20) != 'n') ||
 		((codeAt(str, pos) | 0x20) != 'a') ||
@@ -1866,11 +1860,11 @@ func parseNanText(formatIsBid, sign bool, chFirst int, str string, startPos int)
 	payloadDw0 := uint64(0)
 	payloadDw1 := uint64(0)
 	ch = codeAt(str, pos)
-	pos++
+	pos += 1
 	hasParen := ch == '('
 	if hasParen {
 		ch = codeAt(str, pos)
-		pos++
+		pos += 1
 	}
 	if hasParen || ch != -1 {
 		accumDigitCount := 0
@@ -1885,14 +1879,14 @@ func parseNanText(formatIsBid, sign bool, chFirst int, str string, startPos int)
 			// nothing to the accumulators, so the value of a payload within the
 			// limit is unaffected -- and an over-limit payload wraps these
 			// accumulators, which is defined here and discarded below.
-			accumDigitCount++
+			accumDigitCount += 1
 			if accumDigitCount <= 19 {
 				accum19a = (accum19a * 10) + uint64(d)
 			} else {
 				accum19b = (accum19b * 10) + uint64(d)
 			}
 			ch = codeAt(str, pos)
-			pos++
+			pos += 1
 		}
 		if accumDigitCount == 0 {
 			return 0, 0, errParsingNaN
@@ -1927,12 +1921,12 @@ func parseNanText(formatIsBid, sign bool, chFirst int, str string, startPos int)
 func encodeStringOrError(formatIsBid bool, str string) (hi, lo uint64, err error) {
 	pos := 0
 	chFirst := codeAt(str, pos)
-	pos++
+	pos += 1
 	ch := chFirst
 	sign := ch == '-'
 	if ch == '+' || ch == '-' {
 		ch = codeAt(str, pos)
-		pos++
+		pos += 1
 	}
 	if isDigit(ch) || ch == '.' {
 		return parseFiniteValueText(formatIsBid, sign, ch, str, pos)

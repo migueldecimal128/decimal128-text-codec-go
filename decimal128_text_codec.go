@@ -87,7 +87,8 @@ import (
  *
  * Two mechanisms.
  *
- *   verify(what, cond)  internal-consistency claims -- unreachable for ANY
+ *   verify(condition, message)
+ *                       internal-consistency claims -- unreachable for ANY
  *                       input, so a failure is a codec bug rather than bad
  *                       data. Compiled out unless the `verify` build tag is
  *                       set, and the default is OFF: a consumer links this
@@ -95,7 +96,8 @@ import (
  *                       panic inside a library on data they do not control.
  *                       `go test -tags verify` arms them, and CI runs that.
  *
- *   demand(what, cond)  claims that must survive into a shipping build: that
+ *   demand(condition, message)
+ *                       claims that must survive into a shipping build: that
  *                       the caller's buffer is at least MaxLen, checked once
  *                       on entry to each decoder, and the coefficient-width
  *                       invariant standing in for the removed precision-
@@ -108,20 +110,20 @@ import (
  * A bare bool would evaluate the predicate even when the checks are off.
  * ------------------------------------------------------------------------- */
 // impossible aborts unconditionally. Go spells "does not return" as panic.
-func impossible(what string) {
-	panic("decimal128-text-codec: impossible state: " + what)
+func impossible(message string) {
+	panic("decimal128-text-codec: impossible state: " + message)
 }
 
-func demand(what string, cond bool) {
-	if !cond {
-		impossible(what)
+func demand(condition bool, message string) {
+	if !condition {
+		impossible(message)
 	}
 }
 
-func verify(what string, cond func() bool) {
+func verify(condition func() bool, message string) {
 	if verifyEnabled {
-		if !cond() {
-			impossible(what)
+		if !condition() {
+			impossible(message)
 		}
 	}
 }
@@ -196,12 +198,12 @@ payload >= 10^33 renders as no payload, both per IEEE 754-2019 section 3.5.2.
 	n := decimal128textcodec.Bid128ToAscii(&buf, hi, lo)
 	fmt.Printf("%s\n", buf[:n])
 */
-func Bid128ToAscii(out *[MaxLen]byte, hi, lo uint64) int {
+func Bid128ToAscii(out *[MaxLen]byte, bid128Hi, bid128Lo uint64) int {
 	// The length is returned rather than out[:n]: a slice header carries a
 	// capacity this API has no use for, so out[:n] would hand back
 	// cap == MaxLen and appending to the result would silently write into
 	// the rest of the caller's buffer.
-	return decodeBid128toAscii(out[:], hi, lo)
+	return decodeBid128toAscii(out[:], bid128Hi, bid128Lo)
 }
 
 /*
@@ -238,12 +240,12 @@ section 3.5.2.
 	n := decimal128textcodec.Dpd128ToAscii(&buf, hi, lo)
 	fmt.Printf("%s\n", buf[:n])
 */
-func Dpd128ToAscii(out *[MaxLen]byte, hi, lo uint64) int {
+func Dpd128ToAscii(out *[MaxLen]byte, dpd128Hi, dpd128Lo uint64) int {
 	// The length is returned rather than out[:n]: a slice header carries a
 	// capacity this API has no use for, so out[:n] would hand back
 	// cap == MaxLen and appending to the result would silently write into
 	// the rest of the caller's buffer.
-	return decodeDpd128toAscii(out[:], hi, lo)
+	return decodeDpd128toAscii(out[:], dpd128Hi, dpd128Lo)
 }
 
 /*
@@ -289,8 +291,8 @@ BID128 as a binary integer, DPD128 as a leading digit plus eleven 10-bit
 declets. The same text parses to peer encodings of the same value in either
 format, and the canonical positive quiet NaN is the same bit pattern in both.
 */
-func Bid128Parse(text string) (hi, lo uint64, err error) {
-	return parseInto(true, text)
+func Bid128Parse(str string) (hi, lo uint64, err error) {
+	return parseInto(true, str)
 }
 
 /*
@@ -336,12 +338,12 @@ BID128 as a binary integer, DPD128 as a leading digit plus eleven 10-bit
 declets. The same text parses to peer encodings of the same value in either
 format, and the canonical positive quiet NaN is the same bit pattern in both.
 */
-func Dpd128Parse(text string) (hi, lo uint64, err error) {
-	return parseInto(false, text)
+func Dpd128Parse(str string) (hi, lo uint64, err error) {
+	return parseInto(false, str)
 }
 
-func parseInto(formatIsBid bool, text string) (hi, lo uint64, err error) {
-	hi, lo, err = encodeStringOrError(formatIsBid, text)
+func parseInto(formatIsBid bool, str string) (hi, lo uint64, err error) {
+	hi, lo, err = encodeStringOrError(formatIsBid, str)
 	if err != nil {
 		// Always return an encoding, so a caller who discards the error still
 		// observes a legal datum. The canonical positive quiet NaN is the same
@@ -585,8 +587,8 @@ func u128FmaPow10(x uint64, pow10 int, a uint64) (outHi, outLo uint64) {
  * divided by 5^pow10 with two hardware 64-bit divides.
  */
 func u113DivModPow10Max9(dwHi, dwLo uint64, pow10 int) (qHi, qLo, rem uint64) {
-	verify("pow10 is in the kernel's 1..9 range", func() bool { return pow10 >= 1 && pow10 <= 9 })
-	verify("the dividend is at most 113 bits", func() bool { return clz64(dwHi) >= 15 })
+	verify(func() bool { return pow10 >= 1 && pow10 <= 9 }, "pow10 is in the kernel's 1..9 range")
+	verify(func() bool { return clz64(dwHi) >= 15 }, "the dividend is at most 113 bits")
 
 	mask := (uint64(1) << pow10) - 1
 	b := dwLo & mask
@@ -658,10 +660,10 @@ func residueFromValuePow10(dw1, dw0 uint64, pow10 int) int {
  * nine digits, returning the quotient and the accumulated residue class.
  */
 func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uint64, scaleResidue int) {
-	verify("the coefficient being scaled down is nonzero", func() bool { return (dw1 | dw0) != 0 })
-	verify("the truncation keeps at least one digit", func() bool {
+	verify(func() bool { return (dw1 | dw0) != 0 }, "the coefficient being scaled down is nonzero")
+	verify(func() bool {
 		return truncationNeeded > 0 && truncationNeeded < calcDigitLen128(dw1, dw0)
-	})
+	}, "the truncation keeps at least one digit")
 	scaleResidue = exact
 	dw1T := dw1
 	dw0T := dw0
@@ -700,7 +702,7 @@ func u128ScaleDownPow10(dw1, dw0 uint64, truncationNeeded int) (outHi, outLo uin
  * 63 bits that are then masked away.
  */
 func dpdDecodeDeclet(declet uint64) uint64 {
-	verify("the declet is 10 bits", func() bool { return declet <= 1023 })
+	verify(func() bool { return declet <= 1023 }, "the declet is 10 bits")
 
 	if declet == 0 {
 		return 0
@@ -748,7 +750,7 @@ func dpdDecodeDeclet(declet uint64) uint64 {
 // Encode 0..999 into a 10-bit declet. The inverse of dpdDecodeDeclet over the
 // canonical declets.
 func dpdEncodeDeclet(n uint64) uint64 {
-	verify("the value fits three decimal digits", func() bool { return n <= 999 })
+	verify(func() bool { return n <= 999 }, "the value fits three decimal digits")
 
 	if n == 0 {
 		return 0
@@ -817,7 +819,7 @@ func binFromDeclets(declets uint64) uint64 {
 // Encode a value of at most 18 digits into six packed declets, least
 // significant first. The inverse of binFromDeclets over that range.
 func decletsFromBin(bin uint64) uint64 {
-	verify("the value fits eighteen decimal digits", func() bool { return bin < tenPow18 })
+	verify(func() bool { return bin < tenPow18 }, "the value fits eighteen decimal digits")
 	rest := bin
 	declets := uint64(0)
 	shift := 0
@@ -906,7 +908,7 @@ func renderTailDigitsBeforeIndex(renderDigitCount int, dw uint64, ascii []byte, 
 		t = divTen
 		remainingDigitCount -= 1
 	}
-	verify("exactly renderDigitCount bytes were written", func() bool { return offMaxx-ib == renderDigitCount })
+	verify(func() bool { return offMaxx-ib == renderDigitCount }, "exactly renderDigitCount bytes were written")
 }
 
 /*
@@ -1039,7 +1041,7 @@ func zerAscii(out []byte, sign bool, qExp int) int {
 
 // qExp == 0: a plain integer, no radix point and no exponent.
 func fnzToIntegerAscii(out []byte, sign bool, digitLen int, dw1, dw0 uint64) int {
-	verify("a finite nonzero value has at least one digit", func() bool { return digitLen > 0 })
+	verify(func() bool { return digitLen > 0 }, "a finite nonzero value has at least one digit")
 	signLen := 0
 	if sign {
 		signLen = 1
@@ -1087,7 +1089,7 @@ func fnzToDecimalPointAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 
  * GDAS to-scientific-string form: 1.234E+5, never 1.234E5.
  */
 func fnzToNormalizedScientificAscii(out []byte, sign bool, qExp, digitLen int, dw1, dw0 uint64) int {
-	verify("a finite nonzero value has at least one digit", func() bool { return digitLen > 0 })
+	verify(func() bool { return digitLen > 0 }, "a finite nonzero value has at least one digit")
 	eExp := qExp + (digitLen - 1)
 	eExpAbs := eExp
 	if eExp < 0 {
@@ -1152,14 +1154,14 @@ func fnzAscii(out []byte, sign bool, qExp int, dw1, dw0 uint64) int {
 
 // Unpack a BID128 encoding, per IEEE 754-2019 3.5.2, and render it.
 func decodeBid128toAscii(out []byte, bid128Hi, bid128Lo uint64) int {
-	verify("the field widths tile the encoding", func() bool { return 1+w5+tWidth == 128 })
+	verify(func() bool { return 1+w5+tWidth == 128 }, "the field widths tile the encoding")
 
 	// The API's contract is a buffer of at least MaxLen, so that is what is
 	// checked -- once, on every call, rather than per rendered form. The
 	// public entry points take a *[MaxLen]byte, but that length is gone by
 	// the time the slice reaches here, so it is re-established at this
 	// boundary.
-	demand("the buffer is at least MaxLen bytes", len(out) >= MaxLen)
+	demand(len(out) >= MaxLen, "the buffer is at least MaxLen bytes")
 
 	sign := (bid128Hi & signBit) != 0
 	combination := int((bid128Hi >> (tWidth - 64)) & 0x1FFFF)
@@ -1183,9 +1185,9 @@ func decodeBid128toAscii(out []byte, bid128Hi, bid128Lo uint64) int {
 	} else if (combination >> (w5 - 5)) == 0x1E {
 		return infAscii(out, sign)
 	} else {
-		verify("the remaining combination field is the NaN pattern", func() bool {
+		verify(func() bool {
 			return (combination >> (w5 - 5)) == 0x1F
-		})
+		}, "the remaining combination field is the NaN pattern")
 		isSignaling := ((combination >> (w5 - 6)) & 1) != 0
 		return nanAscii(out, sign, isSignaling, coeffTHi, bid128Lo)
 	}
@@ -1212,7 +1214,7 @@ func decodeDpd128toAscii(out []byte, dpd128Hi, dpd128Lo uint64) int {
 	// public entry points take a *[MaxLen]byte, but that length is gone by
 	// the time the slice reaches here, so it is re-established at this
 	// boundary.
-	demand("the buffer is at least MaxLen bytes", len(out) >= MaxLen)
+	demand(len(out) >= MaxLen, "the buffer is at least MaxLen bytes")
 
 	sign := (dpd128Hi & signBit) != 0
 	combination := int((dpd128Hi >> (tWidth - 64)) & 0x1FFFF)
@@ -1237,9 +1239,9 @@ func decodeDpd128toAscii(out []byte, dpd128Hi, dpd128Lo uint64) int {
 	} else if (combination >> (w5 - 5)) == 0x1E {
 		return infAscii(out, sign)
 	} else {
-		verify("the remaining combination field is the NaN pattern", func() bool {
+		verify(func() bool {
 			return (combination >> (w5 - 5)) == 0x1F
-		})
+		}, "the remaining combination field is the NaN pattern")
 		isNaN = true
 		isSignaling = ((combination >> (w5 - 6)) & 1) != 0
 		d0 = 0
@@ -1281,8 +1283,8 @@ func decodeDpd128toAscii(out []byte, dpd128Hi, dpd128Lo uint64) int {
  * ------------------------------------------------------------------------ */
 
 func bid128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
-	verify("the quantum exponent is in range", func() bool { return qExp >= qMin && qExp <= qMax })
-	verify("the coefficient is at most 34 digits", func() bool { return calcDigitLen128(dw1, dw0) <= 34 })
+	verify(func() bool { return qExp >= qMin && qExp <= qMax }, "the quantum exponent is in range")
+	verify(func() bool { return calcDigitLen128(dw1, dw0) <= 34 }, "the coefficient is at most 34 digits")
 	qBiased := uint64(qExp + bias)
 	s := uint64(0)
 	if sign {
@@ -1302,8 +1304,8 @@ func bid128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
  * BID there is no shared sign-and-exponent step to factor out.
  */
 func dpd128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
-	verify("the quantum exponent is in range", func() bool { return qExp >= qMin && qExp <= qMax })
-	verify("the coefficient is at most 34 digits", func() bool { return calcDigitLen128(dw1, dw0) <= 34 })
+	verify(func() bool { return qExp >= qMin && qExp <= qMax }, "the quantum exponent is in range")
+	verify(func() bool { return calcDigitLen128(dw1, dw0) <= 34 }, "the coefficient is at most 34 digits")
 
 	// Split the coefficient into its low 18 digits and its high 16. Two
 	// divisions by 10^9 rather than one by 10^18, so the existing 128-bit
@@ -1311,14 +1313,14 @@ func dpd128SetFinite(sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	tHi, tLo, r1 := u113DivModPow10Max9(dw1, dw0, 9)
 	tHi, tLo, r2 := u113DivModPow10Max9(tHi, tLo, 9)
 	binLo := (r2 * 1000000000) + r1
-	verify("the high 16 digits fit in one word", func() bool { return tHi == 0 })
+	verify(func() bool { return tHi == 0 }, "the high 16 digits fit in one word")
 	binHi := tLo
 
 	// the top digit rides in the combination field; the other 15 are declets
 	d0 := binHi / tenPow15
 	declets5Hi := decletsFromBin(binHi - (d0 * tenPow15))
 	declets6Lo := decletsFromBin(binLo)
-	verify("the leading digit is a single digit", func() bool { return d0 <= 9 })
+	verify(func() bool { return d0 <= 9 }, "the leading digit is a single digit")
 
 	biasedQExp := qExp + bias
 	expMSB := (biasedQExp >> 12) & 0x3
@@ -1363,14 +1365,14 @@ func bid128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo
  * signaling flag.
  */
 func dpd128SetNaN(sign, isSignaling bool, payloadDw1, payloadDw0 uint64) (hi, lo uint64) {
-	verify("the payload is at most 33 digits", func() bool {
+	verify(func() bool {
 		return calcDigitLen128(payloadDw1, payloadDw0) <= 33
-	})
+	}, "the payload is at most 33 digits")
 
 	tHi, tLo, r1 := u113DivModPow10Max9(payloadDw1, payloadDw0, 9)
 	tHi, tLo, r2 := u113DivModPow10Max9(tHi, tLo, 9)
 	binLo := (r2 * 1000000000) + r1
-	verify("a 33-digit payload leaves 15 digits up top", func() bool { return tHi == 0 })
+	verify(func() bool { return tHi == 0 }, "a 33-digit payload leaves 15 digits up top")
 	declets5Hi := decletsFromBin(tLo)
 	declets6Lo := decletsFromBin(binLo)
 
@@ -1424,9 +1426,9 @@ func coeffQExpFit(dw1, dw0 uint64, qExp int) bool {
  */
 func finalizeClamping(formatIsBid, sign bool, qExp int, dw1, dw0 uint64) (hi, lo uint64) {
 	qExcess := qExp - qMax
-	verify("the excess exponent fits the coefficient's spare digits", func() bool {
+	verify(func() bool {
 		return qExcess > 0 && qExcess <= 34-calcDigitLen128(dw1, dw0)
-	})
+	}, "the excess exponent fits the coefficient's spare digits")
 	pow10Offset := qExcess << 1
 	y1 := pow10Table[pow10Offset+1]
 	y0 := pow10Table[pow10Offset]
@@ -1435,9 +1437,9 @@ func finalizeClamping(formatIsBid, sign bool, qExp int, dw1, dw0 uint64) (hi, lo
 	pp01Lo := dw0 * y1
 	dw0Scaled := pp00Lo
 	dw1Scaled := pp00Hi + pp10Lo + pp01Lo
-	verify("the scaled coefficient is representable at qMax", func() bool {
+	verify(func() bool {
 		return coeffQExpFit(dw1Scaled, dw0Scaled, qMax)
-	})
+	}, "the scaled coefficient is representable at qMax")
 	return setFinite(formatIsBid, sign, qMax, dw1Scaled, dw0Scaled)
 }
 
@@ -1449,7 +1451,7 @@ func finalizeClamping(formatIsBid, sign bool, qExp int, dw1, dw0 uint64) (hi, lo
  */
 func finalizeUnderflowBoundary(formatIsBid, sign bool, dw1, dw0 uint64, residueIn int) (hi, lo uint64) {
 	digitLen := calcDigitLen128(dw1, dw0)
-	verify("the boundary coefficient is nonzero", func() bool { return digitLen != 0 })
+	verify(func() bool { return digitLen != 0 }, "the boundary coefficient is nonzero")
 	scaleResidue := residueFromValuePow10(dw1, dw0, digitLen)
 	totalResidue := residueMerge(scaleResidue, residueIn)
 	coeff := uint64(0)
@@ -1463,9 +1465,9 @@ func finalizeUnderflowBoundary(formatIsBid, sign bool, dw1, dw0 uint64, residueI
 // what precision survives, and round what is left.
 func finalizeSubnormal(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uint64, residueIn int) (hi, lo uint64) {
 	truncationNeeded := qMin - qExpIn
-	verify("the subnormal truncation keeps at least one digit", func() bool {
+	verify(func() bool {
 		return truncationNeeded > 0 && truncationNeeded < calcDigitLen128(dw1In, dw0In)
-	})
+	}, "the subnormal truncation keeps at least one digit")
 
 	dw1T, dw0T, scaleResidue := u128ScaleDownPow10(dw1In, dw0In, truncationNeeded)
 	totalResidue := residueMerge(scaleResidue, residueIn)
@@ -1490,10 +1492,10 @@ func finalizeSubnormal(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uint64, 
 // and the subnormal region.
 func finalizeUnderflowRegion(formatIsBid, sign bool, qExp int, dw1, dw0 uint64, residue int) (hi, lo uint64) {
 	// IEEE 754-2019 7.5 Underflow -- the subnormal region
-	verify("the exponent is below the minimum", func() bool { return qExp < qMin })
+	verify(func() bool { return qExp < qMin }, "the exponent is below the minimum")
 	truncationNeeded := qMin - qExp
 	digitLen := calcDigitLen128(dw1, dw0)
-	verify("the coefficient is at most 34 digits", func() bool { return digitLen <= 34 })
+	verify(func() bool { return digitLen <= 34 }, "the coefficient is at most 34 digits")
 	if truncationNeeded > digitLen {
 		// below half the smallest subnormal: zero, and always inexact
 		return roundAndFinalizeFinite(formatIsBid, sign, qMin, 0, 0, ltHalf)
@@ -1564,7 +1566,7 @@ func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uin
 	 * a loud failure is what you want. A caller that is not a parser, or one
 	 * that parses differently, needs the truncation step back.
 	 */
-	demand("the coefficient is at most 34 digits", calcDigitLen128(dw1In, dw0In) <= 34)
+	demand(calcDigitLen128(dw1In, dw0In) <= 34, "the coefficient is at most 34 digits")
 
 	// Step 4 -- with no precision truncation to outrank it, the underflow test
 	// is simply whether the exponent is below the minimum.
@@ -1592,8 +1594,8 @@ func roundAndFinalizeFinite(formatIsBid, sign bool, qExpIn int, dw1In, dw0In uin
 	}
 
 	// Step 7
-	verify("the exponent is at or above the minimum", func() bool { return qExp >= qMin })
-	verify("the rounded coefficient is at most 34 digits", func() bool { return calcDigitLen128(dw1, dw0) <= 34 })
+	verify(func() bool { return qExp >= qMin }, "the exponent is at or above the minimum")
+	verify(func() bool { return calcDigitLen128(dw1, dw0) <= 34 }, "the rounded coefficient is at most 34 digits")
 	if qExp > qMax {
 		qExcess := qExp - qMax
 		digitLen := calcDigitLen128(dw1, dw0)
@@ -1657,7 +1659,7 @@ func parseFiniteValueText(formatIsBid, sign bool, chFirst int, str string, start
 	prevWasDigit := false
 	afterUnderscore := false
 
-	verify("the first character was already read", func() bool { return chFirst != -1 })
+	verify(func() bool { return chFirst != -1 }, "the first character was already read")
 	ch := chFirst
 	fractionalDigitCount := 0
 	accum19a := uint64(0)
